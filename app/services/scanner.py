@@ -13,7 +13,7 @@ import sqlite3
 import stat as stat_module
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
@@ -486,9 +486,11 @@ def _scan_parallel(
     warning_counts: dict[tuple[str, str], int] = {}
     truncated = False
     workers = min(len(roots), max(1, min(4, os.cpu_count() or 2)))
-    with ThreadPoolExecutor(
+    pool = ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="diskpilot-scan"
-    ) as pool:
+    )
+    futures: dict[Any, int] = {}
+    try:
         futures = {
             pool.submit(
                 _parallel_root,
@@ -502,21 +504,38 @@ def _scan_parallel(
             for index, root in enumerate(roots)
         }
         try:
-            for future in as_completed(futures):
-                index, node, child_warnings, child_truncated = future.result()
-                results[index] = node
-                for key, count in child_warnings.items():
-                    warning_counts[key] = warning_counts.get(key, 0) + count
-                    errors += count
-                truncated = truncated or child_truncated
-                aggregator.finish(index)
-                if token.is_set():
-                    break
+            pending = set(futures)
+            while pending and not token.is_set():
+                done, pending = wait(
+                    pending,
+                    timeout=0.1,
+                    return_when=FIRST_COMPLETED,
+                )
+                for future in done:
+                    index, node, child_warnings, child_truncated = (
+                        future.result()
+                    )
+                    results[index] = node
+                    for key, count in child_warnings.items():
+                        warning_counts[key] = warning_counts.get(key, 0) + count
+                        errors += count
+                    truncated = truncated or child_truncated
+                    aggregator.finish(index)
+                    if token.is_set():
+                        break
         except Exception:
             token.set()
             for future in futures:
                 future.cancel()
             raise
+    finally:
+        # Em cancelamento, não esperamos uma chamada SMB/IO já bloqueada
+        # terminar para devolver o controle à UI. O resultado tardio é
+        # descartado pela geração do AppState.
+        pool.shutdown(
+            wait=not token.is_set(),
+            cancel_futures=True,
+        )
     if token.is_set():
         raise ScanCancelled()
     nodes = [results[index] for index in range(len(roots)) if index in results]

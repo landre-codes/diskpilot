@@ -1059,9 +1059,10 @@ class ExportDialog(SheetDialog):
 
         note = QLabel(
             "A gravação ocorre em segundo plano. CSV: Top 1000 e caminhos das "
-            "sugestões, um por linha; XLSX/XLSB: abas Resumo, Ganho verificado, "
-            "Top 1000, Sugestões e Caminhos das sugestões. XLSB requer Microsoft "
-            "Excel instalado."
+            "sugestões, um por linha; separador de campos e decimal seguem a "
+            "configuração regional do Windows. XLSX/XLSB: abas Resumo, Ganho "
+            "verificado, Top 1000, Sugestões e Caminhos das sugestões. XLSB "
+            "requer Microsoft Excel instalado."
         )
         note.setObjectName("Faint")
         note.setWordWrap(True)

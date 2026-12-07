@@ -7,9 +7,12 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from PySide6.QtCore import QLocale
 
 from .. import APP_NAME
 from appshell.utils import (
@@ -48,9 +51,66 @@ def _gb_value(size: int | float) -> float:
     return round(float(size) / _GB, 3)
 
 
-def _decimal(value: float, places: int) -> str:
-    """Decimal com vírgula para o CSV aberto no Excel pt-BR."""
-    return f"{float(value):.{places}f}".replace(".", ",")
+def _csv_format() -> tuple[str, str]:
+    """Separador de campos e decimal conforme o locale do Windows.
+
+    Em pt-BR, por exemplo, o Excel espera ``;`` e ``,``. Em en-US, ``,`` e
+    ``.``. O delimitador não é fixo para que o CSV abra corretamente em
+    qualquer configuração regional.
+    """
+    decimal_point = str(QLocale.system().decimalPoint() or ".")
+    delimiter = ""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(8)
+            if ctypes.windll.kernel32.GetLocaleInfoW(
+                0x0400,  # LOCALE_USER_DEFAULT
+                0x0000000C,  # LOCALE_SLIST
+                buffer,
+                len(buffer),
+            ):
+                delimiter = buffer.value
+        except Exception:
+            delimiter = ""
+    if not delimiter:
+        delimiter = ";" if decimal_point == "," else ","
+    if delimiter == decimal_point:
+        delimiter = ";" if decimal_point != ";" else ","
+    return delimiter, decimal_point
+
+
+def _decimal(value: float, places: int, decimal_point: str | None = None) -> str:
+    """Decimal no separador regional, sem fixar ponto ou vírgula."""
+    point = decimal_point or _csv_format()[1]
+    text = f"{float(value):.{places}f}"
+    return text if point == "." else text.replace(".", point)
+
+
+def _atomic_temp_path(target: Path) -> Path:
+    """Temporário no mesmo diretório, com a mesma extensão do destino."""
+    token = uuid.uuid4().hex[:8]
+    return target.with_name(
+        f"{target.stem}.tmp-{os.getpid()}-{token}{target.suffix}"
+    )
+
+
+def _atomic_write(
+    path: str | Path, writer: Callable[[Path], None]
+) -> None:
+    """Grava em temporário e só substitui o destino após sucesso."""
+    target = Path(path)
+    temp = _atomic_temp_path(target)
+    try:
+        writer(temp)
+        os.replace(temp, target)
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def safe_spreadsheet_text(value: Any) -> Any:
@@ -130,11 +190,15 @@ def summary_payload(result: ScanResult) -> dict[str, Any]:
     }
 
 
-def write_csv(
-    result: ScanResult, dirs: list[Node], files: list[Node], path: str
+def _write_csv_file(
+    result: ScanResult,
+    dirs: list[Node],
+    files: list[Node],
+    target: Path,
 ) -> None:
-    with Path(path).open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.writer(handle, delimiter=";")
+    with target.open("w", encoding="utf-8-sig", newline="") as handle:
+        delimiter, decimal_point = _csv_format()
+        writer = csv.writer(handle, delimiter=delimiter)
         writer.writerow(
             [
                 "categoria",
@@ -166,8 +230,8 @@ def write_csv(
                 row["caminho"],
                 row["nome"],
                 row["bytes"],
-                _decimal(row["size_gb"], 3),
-                _decimal(row["percentual"], 2),
+                _decimal(row["size_gb"], 3, decimal_point),
+                _decimal(row["percentual"], 2, decimal_point),
                 row["arquivos"],
                 row["pastas"],
                 row["modificado"],
@@ -205,11 +269,24 @@ def write_csv(
                     suggestion.key,
                     suggestion.confidence,
                     suggestion.savings,
-                    _decimal(_gb_value(suggestion.savings), 3),
+                    _decimal(
+                        _gb_value(suggestion.savings),
+                        3,
+                        decimal_point,
+                    ),
                 ]
                 writer.writerow(
                     [safe_spreadsheet_text(value) for value in values]
                 )
+
+
+def write_csv(
+    result: ScanResult, dirs: list[Node], files: list[Node], path: str
+) -> None:
+    _atomic_write(
+        path,
+        lambda temp: _write_csv_file(result, dirs, files, temp),
+    )
 
 
 def _style_header(ws, row: int, count: int) -> None:
@@ -627,7 +704,10 @@ def write_xlsx(
             cell.alignment = Alignment(vertical="top", wrap_text=False)
     paths.freeze_panes = "A2"
 
-    workbook.save(path)
+    _atomic_write(
+        path,
+        lambda temp: workbook.save(str(temp)),
+    )
 
 
 def write_xlsb(
@@ -642,6 +722,8 @@ def write_xlsb(
         str(os.getpid()), encoding="utf-8"
     )
     temp_xlsx = temp_dir / "export.xlsx"
+    target = Path(path).resolve()
+    temp_target = _atomic_temp_path(target)
     try:
         write_xlsx(result, dirs, files, str(temp_xlsx), history)
         import pythoncom
@@ -657,13 +739,20 @@ def write_xlsb(
                 excel.DisplayAlerts = False
                 book = excel.Workbooks.Open(str(temp_xlsx))
                 try:
-                    book.SaveAs(str(Path(path).resolve()), FileFormat=50)
+                    book.SaveAs(str(temp_target), FileFormat=50)
                 finally:
                     book.Close(False)
             finally:
                 excel.Quit()
         finally:
             pythoncom.CoUninitialize()
+        os.replace(temp_target, target)
+    except BaseException:
+        try:
+            temp_target.unlink()
+        except OSError:
+            pass
+        raise
     finally:
         try:
             shutil.rmtree(temp_dir)

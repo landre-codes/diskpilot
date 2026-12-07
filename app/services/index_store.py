@@ -34,6 +34,14 @@ logger = logging.getLogger("diskpilot.index")
 
 SCHEMA_VERSION = 1
 MANAGED_INDEX_NAME = re.compile(r"^search-[0-9a-f]{32}\.sqlite$")
+SQLITE_TIMEOUT_S = 10.0
+
+
+def _connect(path: str | Path) -> sqlite3.Connection:
+    """Conexão com timeout explícito para concorrência de índice/consulta."""
+    conn = sqlite3.connect(str(path), timeout=SQLITE_TIMEOUT_S)
+    conn.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT_S * 1000)}")
+    return conn
 
 
 def is_managed_index(path: str | Path, base_dir: str | Path) -> bool:
@@ -255,7 +263,7 @@ class SearchIndex:
         """Consolida índices prontos em um novo snapshot, sem árvore em RAM."""
         if not sources:
             raise ValueError("nenhum índice para consolidar")
-        conn = sqlite3.connect(target.path)
+        conn = _connect(target.path)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         conn.executescript(SCHEMA)
@@ -666,7 +674,7 @@ class SearchIndex:
         if self.path.exists():
             self.path.unlink()
         total = max(1, result.total_files + result.total_dirs)
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         processed = 0
         ok = False
 
@@ -862,7 +870,7 @@ class SearchIndex:
             return 1 if cancel is not None and cancel.is_set() else 0
 
         try:
-            conn = sqlite3.connect(self.path)
+            conn = _connect(self.path)
             conn.execute("PRAGMA query_only=ON")
             if cancel is not None:
                 conn.set_progress_handler(interrupted, 1000)
@@ -1251,7 +1259,7 @@ class SearchIndex:
         if cancel is not None and cancel.is_set():
             raise TaskCancelled()
         key = path_key(root_path)
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             if cancel is not None:
                 conn.set_progress_handler(
@@ -1363,7 +1371,7 @@ class SearchIndex:
         if not self.path.is_file():
             return False
         payload = json.dumps(summary, ensure_ascii=False)
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta ("
@@ -1392,7 +1400,7 @@ class SearchIndex:
         """Lê o resumo detalhado persistido na metadata, se existir."""
         if not self.path.is_file():
             return None
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'summary_json'"
@@ -1444,7 +1452,7 @@ class SearchIndex:
             "name_desc": "name_fold DESC, size DESC",
             "recent": "mtime DESC, size DESC",
         }.get(sort_key, "size DESC, name_fold ASC")
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.execute("PRAGMA query_only=ON")
             total = int(
@@ -1476,7 +1484,7 @@ class SearchIndex:
         if not self.path.is_file():
             return []
         result: list[Node] = []
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.execute("PRAGMA query_only=ON")
             columns = {
@@ -1510,7 +1518,7 @@ class SearchIndex:
             return [], []
         if not self.path.is_file():
             return [], []
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.execute("PRAGMA query_only=ON")
             rows = conn.execute(
@@ -1538,7 +1546,7 @@ class SearchIndex:
         """Itens imediatamente abaixo das raízes, para o resumo do dashboard."""
         if not self.path.is_file():
             return []
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.execute("PRAGMA query_only=ON")
             query = (
@@ -1610,7 +1618,7 @@ class SearchIndex:
             "recent": "n.mtime DESC, n.size DESC",
         }.get(sort_key, "n.size DESC, n.name_fold ASC")
         where = " AND ".join(clauses)
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
 
         def interrupted() -> int:
             return 1 if cancel is not None and cancel.is_set() else 0
@@ -1654,7 +1662,7 @@ class IndexWriter:
         self, index: SearchIndex, cancel: threading.Event | None = None
     ) -> None:
         self.index = index
-        self.conn = sqlite3.connect(index.path)
+        self.conn = _connect(index.path)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.executescript(SCHEMA)

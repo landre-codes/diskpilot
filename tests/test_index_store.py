@@ -14,6 +14,14 @@ from appshell.tasks import TaskCancelled
 from appshell.utils import normalize_path
 
 
+def test_connect_sets_busy_timeout(tmp_path: Path) -> None:
+    conn = index_store._connect(tmp_path / "timeout.sqlite")
+    try:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 10_000
+    finally:
+        conn.close()
+
+
 def _result() -> ScanResult:
     root = Node(path="C:/raiz", name="raiz", is_dir=True, dirs=1)
     root.children = [

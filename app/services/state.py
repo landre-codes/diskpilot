@@ -188,7 +188,7 @@ class ScanTask(Task):
                         self.roots,
                         self.index,
                         self.cancel,
-                        progress_cb=self.signals.progress.emit,
+                        progress_cb=self._emit_progress,
                         max_entries=self.max_entries,
                     )
                 target = SearchIndex.create(self.index.path.parent)
@@ -197,11 +197,11 @@ class ScanTask(Task):
                         self.roots,
                         self.index,
                         self.cancel,
-                        progress_cb=self.signals.progress.emit,
+                        progress_cb=self._emit_progress,
                         max_entries=self.max_entries,
                         suggestions=False,
                     )
-                    self.signals.progress.emit(
+                    self._emit_progress(
                         ScanProgress(
                             current="Consolidando índice…",
                             roots_total=1,
@@ -235,11 +235,18 @@ class ScanTask(Task):
             return scan_paths(
                 self.roots,
                 self.cancel,
-                progress_cb=self.signals.progress.emit,
+                progress_cb=self._emit_progress,
                 max_entries=self.max_entries,
             )
         except ScanCancelled as exc:
             raise TaskCancelled() from exc
+
+    def _emit_progress(self, progress: ScanProgress) -> None:
+        """Ignora progresso que chega depois da liberação dos sinais."""
+        try:
+            self.signals.progress.emit(progress)
+        except RuntimeError:
+            pass
 
 
 class RestoreTask(Task):

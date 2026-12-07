@@ -6,8 +6,20 @@ from pathlib import Path
 import pytest
 from openpyxl import load_workbook
 
-from app.services.exporter import safe_spreadsheet_text, write_csv, write_xlsx
+import app.services.exporter as exporter_module
+from app.services.exporter import (
+    _atomic_write,
+    safe_spreadsheet_text,
+    write_csv,
+    write_xlsx,
+)
 from app.services.model import Node, ScanResult, Suggestion
+
+
+def _csv_rows(path: Path) -> list[list[str]]:
+    delimiter, _ = exporter_module._csv_format()
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.reader(handle, delimiter=delimiter))
 
 
 def _scan(tmp_path: Path) -> tuple[ScanResult, list[Node]]:
@@ -68,8 +80,7 @@ def test_csv_neutralizes_formula_like_fields(tmp_path: Path) -> None:
     output = tmp_path / "export.csv"
     write_csv(result, [], files, str(output))
 
-    with output.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.reader(handle, delimiter=";"))
+    rows = _csv_rows(output)
 
     assert rows[1][2] == "'=1+1"
     assert rows[1][3] == "'=1+1.txt"
@@ -83,6 +94,83 @@ def test_csv_neutralizes_formula_like_fields(tmp_path: Path) -> None:
     assert files[0].path == "=1+1"
     assert files[0].name == "=1+1.txt"
     assert files[0].error == "+ERRO"
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "decimal_point"),
+    [(";", ","), (",", ".")],
+)
+def test_csv_uses_regional_separators(
+    tmp_path: Path,
+    monkeypatch,
+    delimiter: str,
+    decimal_point: str,
+) -> None:
+    monkeypatch.setattr(
+        exporter_module,
+        "_csv_format",
+        lambda: (delimiter, decimal_point),
+    )
+    result, files = _scan(tmp_path)
+    output = tmp_path / "decimais.csv"
+    write_csv(result, [], files, str(output))
+
+    with output.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.reader(handle, delimiter=delimiter))
+    expected_gb = f"0{decimal_point}000"
+    expected_pct = f"100{decimal_point}00"
+    assert rows[1][5] == expected_gb
+    assert rows[1][6] == expected_pct
+    assert rows[-1][19] == expected_gb
+
+
+def test_xlsx_keeps_numeric_values_as_numbers(tmp_path: Path) -> None:
+    result, files = _scan(tmp_path)
+    output = tmp_path / "numeros.xlsx"
+    write_xlsx(result, [], files, str(output))
+
+    workbook = load_workbook(output, data_only=False)
+    top = workbook["Top 1000"]
+    assert top["F2"].value == 0.0
+    assert top["G2"].value == 100.0
+    assert top["F2"].data_type == "n"
+    assert top["G2"].data_type == "n"
+
+
+def test_atomic_write_preserves_target_on_failure(tmp_path: Path) -> None:
+    target = tmp_path / "dados.csv"
+    target.write_text("original", encoding="utf-8")
+
+    def fail(temp: Path) -> None:
+        temp.write_text("parcial", encoding="utf-8")
+        raise OSError("falha simulada")
+
+    with pytest.raises(OSError):
+        _atomic_write(target, fail)
+
+    assert target.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob("dados.tmp-*"))
+
+
+def test_csv_export_preserves_existing_target_on_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    result, files = _scan(tmp_path)
+    target = tmp_path / "saida.csv"
+    target.write_text("original", encoding="utf-8")
+
+    def fail(*_args, **_kwargs) -> None:
+        raise OSError("falha no meio da gravação")
+
+    monkeypatch.setattr(
+        "app.services.exporter._write_csv_file",
+        fail,
+    )
+    with pytest.raises(OSError):
+        write_csv(result, [], files, str(target))
+
+    assert target.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob("saida.tmp-*"))
 
 
 def test_xlsx_keeps_formula_like_fields_as_text(tmp_path: Path) -> None:
@@ -147,9 +235,7 @@ def test_suggestion_paths_are_exported_one_per_row(tmp_path: Path) -> None:
 
     csv_path = tmp_path / "sugestoes.csv"
     write_csv(result, [], [], str(csv_path))
-    with csv_path.open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.reader(handle, delimiter=";"))
-    suggestion_rows = [row for row in rows[1:] if row[14] == "sugestao_path"]
+    suggestion_rows = [row for row in _csv_rows(csv_path)[1:] if row[14] == "sugestao_path"]
     assert [row[2] for row in suggestion_rows] == [
         r"C:\dados\cache1",
         r"C:\dados\cache2",

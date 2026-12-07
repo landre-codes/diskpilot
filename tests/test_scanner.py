@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 
 import app.services.scanner as scanner_module
-from app.services.model import all_nodes
+from app.services.model import Node, all_nodes
 from app.services.scanner import scan_paths
 
 
@@ -16,6 +18,47 @@ def _make_tree(root: Path, files: int = 8) -> None:
             (folder / f"file_{file_index}.bin").write_bytes(
                 b"x" * (index + 1) * 10
             )
+
+
+def test_cancel_parallel_scan_returns_without_waiting_blocked_worker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    roots = [str(tmp_path / "a"), str(tmp_path / "b")]
+
+    def fake_parallel(
+        index, root, token, aggregator, max_entries, budget
+    ):
+        time.sleep(0.5)
+        return (
+            index,
+            Node(path=root, name=root, is_dir=True, dirs=1),
+            {},
+            False,
+        )
+
+    monkeypatch.setattr(scanner_module, "_parallel_root", fake_parallel)
+    cancel = threading.Event()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            scan_paths(roots, cancel=cancel)
+        except scanner_module.ScanCancelled as exc:
+            errors.append(exc)
+        except BaseException as exc:  # pragma: no cover - diagnóstico
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    time.sleep(0.15)
+    cancel.set()
+    worker.join(timeout=0.5)
+
+    assert not worker.is_alive()
+    assert errors
+    assert isinstance(errors[0], scanner_module.ScanCancelled)
+    assert time.monotonic() - started < 0.6
 
 
 def test_parallel_roots_match_sequential_totals(tmp_path: Path) -> None:
