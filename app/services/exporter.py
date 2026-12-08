@@ -5,14 +5,18 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import re
 import shutil
 import tempfile
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QLocale
+
+from appshell.tasks import TaskCancelled
 
 from .. import APP_NAME
 from appshell.utils import (
@@ -45,6 +49,8 @@ def default_export_path(prefix: str, extension: str) -> str:
 TOP_EXPORT_LIMIT = 1000
 _GB = 1024 ** 3
 _RISKY_PREFIXES = ("=", "+", "-", "@")
+# XML 1.0 não aceita estes controles; openpyxl os rejeita no XLSX.
+_ILLEGAL_XLSX_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _gb_value(size: int | float) -> float:
@@ -97,13 +103,16 @@ def _atomic_temp_path(target: Path) -> Path:
 
 
 def _atomic_write(
-    path: str | Path, writer: Callable[[Path], None]
+    path: str | Path,
+    writer: Callable[[Path], None],
+    cancel: threading.Event | None = None,
 ) -> None:
     """Grava em temporário e só substitui o destino após sucesso."""
     target = Path(path)
     temp = _atomic_temp_path(target)
     try:
         writer(temp)
+        _check_cancel(cancel)
         os.replace(temp, target)
     except BaseException:
         try:
@@ -113,12 +122,20 @@ def _atomic_write(
         raise
 
 
+def sanitize_text(value: Any) -> Any:
+    """Remove controles inválidos para XML/XLSX de textos exportados."""
+    if not isinstance(value, str):
+        return value
+    return _ILLEGAL_XLSX_CHARS.sub("\uFFFD", value)
+
+
 def safe_spreadsheet_text(value: Any) -> Any:
     """Neutraliza texto que planilhas possam interpretar como fórmula.
 
     Aplica-se apenas à saída; o modelo em memória mantém o nome original.
     O prefixo apostrofo é a forma documentada e testada para CSV.
     """
+    value = sanitize_text(value)
     if not isinstance(value, str) or not value:
         return value
     if value[0] in "\t\r\n" or value.lstrip(" \t\r\n")[:1] in _RISKY_PREFIXES:
@@ -127,11 +144,19 @@ def safe_spreadsheet_text(value: Any) -> Any:
 
 
 def _force_text_cells(ws) -> None:
-    """Garante que strings do XLSX sejam células de texto, não fórmulas."""
+    """Garante strings como texto e remove controles inválidos do XLSX."""
     for row in ws.iter_rows():
         for cell in row:
             if isinstance(cell.value, str):
+                cleaned = sanitize_text(cell.value)
+                if cleaned != cell.value:
+                    cell.value = cleaned
                 cell.data_type = "s"
+
+
+def _append_safe(ws, values: list[Any]) -> None:
+    """Adiciona uma linha sanitizando antes de o openpyxl validar o XML."""
+    ws.append([sanitize_text(value) for value in values])
 
 
 def item_rows(
@@ -190,12 +215,31 @@ def summary_payload(result: ScanResult) -> dict[str, Any]:
     }
 
 
+def _check_cancel(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise TaskCancelled()
+
+
+def _save_workbook_atomic(
+    workbook,
+    path: str | Path,
+    cancel: threading.Event | None = None,
+) -> None:
+    def save(temp: Path) -> None:
+        _check_cancel(cancel)
+        workbook.save(str(temp))
+
+    _atomic_write(path, save, cancel)
+
+
 def _write_csv_file(
     result: ScanResult,
     dirs: list[Node],
     files: list[Node],
     target: Path,
+    cancel: threading.Event | None = None,
 ) -> None:
+    _check_cancel(cancel)
     with target.open("w", encoding="utf-8-sig", newline="") as handle:
         delimiter, decimal_point = _csv_format()
         writer = csv.writer(handle, delimiter=delimiter)
@@ -224,6 +268,7 @@ def _write_csv_file(
             ]
         )
         for row in item_rows(dirs, files, result.total_size):
+            _check_cancel(cancel)
             values = [
                 row["categoria"],
                 row["ranking"],
@@ -249,6 +294,7 @@ def _write_csv_file(
             writer.writerow([safe_spreadsheet_text(value) for value in values])
         for suggestion in result.suggestions:
             for path in suggestion.paths:
+                _check_cancel(cancel)
                 values = [
                     "Sugestão",
                     "",
@@ -281,11 +327,19 @@ def _write_csv_file(
 
 
 def write_csv(
-    result: ScanResult, dirs: list[Node], files: list[Node], path: str
+    result: ScanResult,
+    dirs: list[Node],
+    files: list[Node],
+    path: str,
+    *,
+    cancel: threading.Event | None = None,
 ) -> None:
     _atomic_write(
         path,
-        lambda temp: _write_csv_file(result, dirs, files, temp),
+        lambda temp: _write_csv_file(
+            result, dirs, files, temp, cancel
+        ),
+        cancel,
     )
 
 
@@ -312,10 +366,10 @@ def _write_gain_sheet(
     available = bool(comparison.get("available"))
     comparable = bool(comparison.get("comparable"))
 
-    sheet.append(["Ganho verificado", ""])
+    _append_safe(sheet, ["Ganho verificado", ""])
     sheet.merge_cells("A1:H1")
     sheet["A1"].font = Font(bold=True, size=14)
-    sheet.append(
+    _append_safe(sheet,
         [
             "Redução líquida observada entre os dois snapshots mais recentes; "
             "não é prova de exclusão. Movimentos, permissões e mudanças de "
@@ -325,8 +379,8 @@ def _write_gain_sheet(
     sheet.merge_cells("A2:H2")
     sheet["A2"].alignment = Alignment(wrap_text=True, vertical="top")
     sheet.row_dimensions[2].height = 42
-    sheet.append([])
-    sheet.append(["Comparação", ""])
+    _append_safe(sheet, [])
+    _append_safe(sheet, ["Comparação", ""])
     _style_header(sheet, 4, 2)
 
     reason = str(comparison.get("reason", "") or "")
@@ -376,13 +430,13 @@ def _write_gain_sheet(
         ("Snapshots no histórico", len(comparison.get("history", []))),
     ]
     for label, value in summary_rows:
-        sheet.append([label, value])
+        _append_safe(sheet, [label, value])
 
     root_rows = comparison.get("roots", [])
     if root_rows:
-        sheet.append([])
+        _append_safe(sheet, [])
         roots_title = sheet.max_row + 1
-        sheet.append(["Por raiz", ""])
+        _append_safe(sheet, ["Por raiz", ""])
         sheet.cell(row=roots_title, column=1).font = Font(bold=True)
         headers = [
             "Caminho",
@@ -394,10 +448,10 @@ def _write_gain_sheet(
             "Δ pastas",
             "Situação",
         ]
-        sheet.append(headers)
+        _append_safe(sheet, headers)
         _style_header(sheet, sheet.max_row, len(headers))
         for row in root_rows:
-            sheet.append(
+            _append_safe(sheet,
                 [
                     row.get("path", ""),
                     format_bytes(row.get("before_size", 0)),
@@ -412,9 +466,9 @@ def _write_gain_sheet(
 
     history_rows = comparison.get("history", [])
     if history_rows:
-        sheet.append([])
+        _append_safe(sheet, [])
         history_title = sheet.max_row + 1
-        sheet.append(["Histórico de snapshots", ""])
+        _append_safe(sheet, ["Histórico de snapshots", ""])
         sheet.cell(row=history_title, column=1).font = Font(bold=True)
         history_headers = [
             "Data",
@@ -426,10 +480,10 @@ def _write_gain_sheet(
             "Entradas do índice",
             "Truncado",
         ]
-        sheet.append(history_headers)
+        _append_safe(sheet, history_headers)
         _style_header(sheet, sheet.max_row, len(history_headers))
         for entry in history_rows:
-            sheet.append(
+            _append_safe(sheet,
                 [
                     format_datetime(entry.get("started_at")),
                     format_bytes(entry.get("total_size", 0)),
@@ -442,8 +496,8 @@ def _write_gain_sheet(
                 ]
             )
     else:
-        sheet.append([])
-        sheet.append(
+        _append_safe(sheet, [])
+        _append_safe(sheet,
             [
                 "Ainda não há snapshots publicados. O histórico começa após "
                 "a primeira análise concluída."
@@ -471,7 +525,10 @@ def write_xlsx(
     files: list[Node],
     path: str,
     history: list[dict[str, Any]] | None = None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> None:
+    _check_cancel(cancel)
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
 
@@ -480,14 +537,14 @@ def write_xlsx(
     summary = workbook.active
     summary.title = "Resumo"
     payload = summary_payload(result)
-    summary.append([APP_NAME, ""])
+    _append_safe(summary, [APP_NAME, ""])
     summary.merge_cells("A1:B1")
     summary["A1"].font = Font(bold=True, size=14)
-    summary.append(
+    _append_safe(summary,
         ["Exportado em", datetime.now().strftime("%d/%m/%Y %H:%M")]
     )
-    summary.append([])
-    summary.append(["Métrica", "Valor"])
+    _append_safe(summary, [])
+    _append_safe(summary, ["Métrica", "Valor"])
     _style_header(summary, 4, 2)
     for label, value in (
         ("Espaço analisado", payload.get("total_formatado", "")),
@@ -499,12 +556,12 @@ def write_xlsx(
         ("Início", payload.get("iniciado_em", "")),
         ("Varredura limitada", payload.get("truncado", "Não")),
     ):
-        summary.append([label, value])
-    summary.append([])
+        _append_safe(summary, [label, value])
+    _append_safe(summary, [])
     roots_row = summary.max_row + 1
-    summary.append(["Raízes", ""])
+    _append_safe(summary, ["Raízes", ""])
     summary.cell(row=roots_row, column=1).font = Font(bold=True)
-    summary.append(
+    _append_safe(summary,
         [
             "Caminho",
             "Nome",
@@ -518,7 +575,7 @@ def write_xlsx(
     )
     _style_header(summary, roots_row + 1, 8)
     for root in payload.get("raizes", []):
-        summary.append(
+        _append_safe(summary,
             [
                 root["caminho"],
                 root["nome"],
@@ -563,10 +620,10 @@ def write_xlsx(
         "Erro",
         "Unidade",
     ]
-    top.append(headers)
+    _append_safe(top, headers)
     _style_header(top, 1, len(headers))
     for row in item_rows(dirs, files, result.total_size):
-        top.append(
+        _append_safe(top,
             [
                 row["categoria"],
                 row["ranking"],
@@ -624,10 +681,10 @@ def write_xlsx(
         "Nota",
         "Qtde. de caminhos",
     ]
-    suggestions.append(sug_headers)
+    _append_safe(suggestions, sug_headers)
     _style_header(suggestions, 1, len(sug_headers))
     for suggestion in result.suggestions:
-        suggestions.append(
+        _append_safe(suggestions,
             [
                 suggestion.key,
                 suggestion.title,
@@ -671,11 +728,11 @@ def write_xlsx(
         "Economia (GB)",
         "Caminho",
     ]
-    paths.append(path_headers)
+    _append_safe(paths, path_headers)
     _style_header(paths, 1, len(path_headers))
     for suggestion in result.suggestions:
         for path_value in suggestion.paths:
-            paths.append(
+            _append_safe(paths,
                 [
                     suggestion.key,
                     suggestion.title,
@@ -704,10 +761,8 @@ def write_xlsx(
             cell.alignment = Alignment(vertical="top", wrap_text=False)
     paths.freeze_panes = "A2"
 
-    _atomic_write(
-        path,
-        lambda temp: workbook.save(str(temp)),
-    )
+    _check_cancel(cancel)
+    _save_workbook_atomic(workbook, path, cancel)
 
 
 def write_xlsb(
@@ -716,7 +771,10 @@ def write_xlsb(
     files: list[Node],
     path: str,
     history: list[dict[str, Any]] | None = None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> None:
+    _check_cancel(cancel)
     temp_dir = Path(tempfile.mkdtemp(prefix="diskpilot-xlsb-"))
     (temp_dir / ".diskpilot-owner").write_text(
         str(os.getpid()), encoding="utf-8"
@@ -725,7 +783,10 @@ def write_xlsb(
     target = Path(path).resolve()
     temp_target = _atomic_temp_path(target)
     try:
-        write_xlsx(result, dirs, files, str(temp_xlsx), history)
+        write_xlsx(
+            result, dirs, files, str(temp_xlsx), history, cancel=cancel
+        )
+        _check_cancel(cancel)
         import pythoncom
         import win32com.client as win32
 
@@ -746,6 +807,7 @@ def write_xlsb(
                 excel.Quit()
         finally:
             pythoncom.CoUninitialize()
+        _check_cancel(cancel)
         os.replace(temp_target, target)
     except BaseException:
         try:

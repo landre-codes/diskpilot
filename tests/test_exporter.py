@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import threading
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from app.services.exporter import (
     write_xlsx,
 )
 from app.services.model import Node, ScanResult, Suggestion
+from appshell.tasks import TaskCancelled
 
 
 def _csv_rows(path: Path) -> list[list[str]]:
@@ -152,6 +154,24 @@ def test_atomic_write_preserves_target_on_failure(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("dados.tmp-*"))
 
 
+def test_atomic_write_cancels_before_replacing_target(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "dados.csv"
+    target.write_text("original", encoding="utf-8")
+    cancel = threading.Event()
+
+    def write_and_cancel(temp: Path) -> None:
+        temp.write_text("novo", encoding="utf-8")
+        cancel.set()
+
+    with pytest.raises(TaskCancelled):
+        _atomic_write(target, write_and_cancel, cancel)
+
+    assert target.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob("dados.tmp-*"))
+
+
 def test_csv_export_preserves_existing_target_on_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -171,6 +191,40 @@ def test_csv_export_preserves_existing_target_on_failure(
 
     assert target.read_text(encoding="utf-8") == "original"
     assert not list(tmp_path.glob("saida.tmp-*"))
+
+
+def test_xlsx_sanitizes_control_characters(tmp_path: Path) -> None:
+    result, files = _scan(tmp_path)
+    files[0].error = "erro\x01quebrado"
+    result.suggestions[0].note = "nota\x1f"
+    output = tmp_path / "controles.xlsx"
+
+    write_xlsx(result, [], files, str(output))
+
+    workbook = load_workbook(output, data_only=False)
+    top = workbook["Top 1000"]
+    suggestions = workbook["Sugestões"]
+    assert "\x01" not in top["M2"].value
+    assert "\uFFFD" in top["M2"].value
+    assert "\x1f" not in suggestions["H2"].value
+    assert "\uFFFD" in suggestions["H2"].value
+
+
+def test_cancel_before_export_preserves_target(tmp_path: Path) -> None:
+    result, files = _scan(tmp_path)
+    target = tmp_path / "cancelado.csv"
+    target.write_text("original", encoding="utf-8")
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(TaskCancelled):
+        write_csv(result, [], files, str(target), cancel=cancel)
+    assert target.read_text(encoding="utf-8") == "original"
+
+    xlsx = tmp_path / "cancelado.xlsx"
+    with pytest.raises(TaskCancelled):
+        write_xlsx(result, [], files, str(xlsx), cancel=cancel)
+    assert not xlsx.exists()
 
 
 def test_xlsx_keeps_formula_like_fields_as_text(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
@@ -56,12 +57,14 @@ from ..services.exporter import (
     TOP_EXPORT_LIMIT,
     default_export_dir,
     default_export_path,
+    sanitize_text,
     write_csv,
     write_xlsb,
     write_xlsx,
 )
 from ..services.history import compare_snapshots
 from ..services.model import ScanResult, top_items
+from appshell.tasks import TaskCancelled
 from appshell.theme import get_theme
 from appshell.utils import (
     avatar_photo,
@@ -873,6 +876,7 @@ class TopItemsDialog(SheetDialog):
 class _ExportSignals(QObject):
     finished = Signal(str)
     failed = Signal(str)
+    cancelled = Signal()
 
 
 class _ExportTask(QRunnable):
@@ -885,6 +889,7 @@ class _ExportTask(QRunnable):
         path: str,
         signals: _ExportSignals,
         history: list[dict] | None = None,
+        cancel: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -893,12 +898,23 @@ class _ExportTask(QRunnable):
         self.path = path
         self.signals = signals
         self.history = list(history or [])
+        self.cancel = cancel or threading.Event()
 
     def run(self) -> None:
         try:
+            if self.cancel.is_set():
+                raise TaskCancelled()
             dirs, files = top_items(self.result, TOP_EXPORT_LIMIT)
+            if self.cancel.is_set():
+                raise TaskCancelled()
             if self.fmt == "csv":
-                write_csv(self.result, dirs, files, self.path)
+                write_csv(
+                    self.result,
+                    dirs,
+                    files,
+                    self.path,
+                    cancel=self.cancel,
+                )
             elif self.fmt == "xlsx":
                 write_xlsx(
                     self.result,
@@ -906,6 +922,7 @@ class _ExportTask(QRunnable):
                     files,
                     self.path,
                     history=self.history,
+                    cancel=self.cancel,
                 )
             else:
                 write_xlsb(
@@ -914,7 +931,10 @@ class _ExportTask(QRunnable):
                     files,
                     self.path,
                     history=self.history,
+                    cancel=self.cancel,
                 )
+        except TaskCancelled:
+            self.signals.cancelled.emit()
         except ImportError as exc:
             logger.exception("dependência ausente na exportação %s", self.fmt)
             if self.fmt == "xlsb":
@@ -929,10 +949,12 @@ class _ExportTask(QRunnable):
                 )
             self.signals.failed.emit(message)
         except Exception as exc:  # pragma: no cover - borda de I/O/Excel
-            message = str(exc) or exc.__class__.__name__
+            message = sanitize_text(
+                str(exc) or exc.__class__.__name__
+            )
             if self.fmt == "xlsb":
                 message += " — XLSB requer Microsoft Excel instalado."
-            self.signals.failed.emit(message)
+            self.signals.failed.emit(str(message))
         else:
             self.signals.finished.emit(self.path)
 
@@ -961,9 +983,11 @@ class ExportDialog(SheetDialog):
         self._fmt = "csv"
         self._exporting = False
         self._task: _ExportTask | None = None
+        self._cancel_event: threading.Event | None = None
         self._signals = _ExportSignals()
         self._signals.finished.connect(self._export_finished)
         self._signals.failed.connect(self._export_failed)
+        self._signals.cancelled.connect(self._export_cancelled)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
 
@@ -1200,8 +1224,10 @@ class ExportDialog(SheetDialog):
             finally:
                 confirm.deleteLater()
         self._exporting = True
+        self._cancel_event = threading.Event()
         self.export_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setText("Cancelar exportação")
         self.status.setText(f"Exportando em segundo plano: {path}")
         task = _ExportTask(
             self.format_btn.current(),
@@ -1209,31 +1235,51 @@ class ExportDialog(SheetDialog):
             str(path),
             self._signals,
             history=self.history,
+            cancel=self._cancel_event,
         )
         self._task = task
         self._pool.start(task)
 
-    def _export_finished(self, path: str) -> None:
+    def _request_cancel(self) -> None:
+        if not self._exporting:
+            return
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.cancel_btn.setEnabled(False)
+        self.status.setText("Cancelando exportação…")
+
+    def _reset_export_controls(self) -> None:
         self._exporting = False
         self._task = None
+        self._cancel_event = None
+        self.export_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setText("Cancelar")
+
+    def _export_finished(self, path: str) -> None:
+        self._reset_export_controls()
         self.exported_path = path
         self.accept()
 
     def _export_failed(self, message: str) -> None:
-        self._exporting = False
-        self._task = None
+        self._reset_export_controls()
         self.status.setText("")
-        self.export_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(True)
         self._show_error(message)
+
+    def _export_cancelled(self) -> None:
+        self._reset_export_controls()
+        self.error.setVisible(False)
+        self.status.setText("Exportação cancelada.")
 
     def reject(self) -> None:
         if self._exporting:
+            self._request_cancel()
             return
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._exporting:
+            self._request_cancel()
             event.ignore()
             return
         super().closeEvent(event)

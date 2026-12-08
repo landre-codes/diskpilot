@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QPoint
@@ -10,6 +11,8 @@ from PySide6.QtGui import QColor, QImage
 from app.config import AppConfig
 from app.services.model import ScanResult, ScanWarning
 from appshell.theme import init_theme
+from appshell.tasks import TaskCancelled
+from app.widgets import dialogs as dialogs_module
 from app.widgets.dialogs import (
     ExportDialog,
     FolderPickerDialog,
@@ -69,6 +72,56 @@ def test_export_dialog_validates_and_writes_csv(qapp, qtbot, tmp_path: Path) -> 
 
     assert Path(dialog.exported_path).is_file()
     assert dialog.result() == QDialog.DialogCode.Accepted
+    dialog.close()
+
+
+def test_export_dialog_cancel_requests_task_stop(
+    qapp, qtbot, tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+    init_theme(qapp, config)
+    dialog = ExportDialog(None, ScanResult())
+    qtbot.addWidget(dialog)
+    dialog._exporting = True
+    dialog._cancel_event = threading.Event()
+    dialog._request_cancel()
+
+    assert dialog._cancel_event.is_set()
+    assert "Cancelando" in dialog.status.text()
+
+    dialog._export_cancelled()
+    assert not dialog._exporting
+    assert dialog.cancel_btn.text() == "Cancelar"
+    dialog.close()
+
+
+def test_export_dialog_cancels_background_task(
+    qapp, qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    init_theme(qapp, config)
+    started: list[threading.Event] = []
+
+    def slow_csv(*_args, cancel=None, **_kwargs) -> None:
+        started.append(cancel)
+        cancel.wait(2)
+        raise TaskCancelled()
+
+    monkeypatch.setattr(dialogs_module, "write_csv", slow_csv)
+    dialog = ExportDialog(None, ScanResult())
+    qtbot.addWidget(dialog)
+    dialog.folder_edit.setText(str(tmp_path))
+    dialog.name_edit.setText("cancelar.csv")
+    dialog._update_target()
+    dialog._export()
+    qtbot.waitUntil(lambda: bool(started), timeout=2000)
+
+    assert dialog.cancel_btn.isEnabled()
+    dialog.cancel_btn.click()
+    qtbot.waitUntil(lambda: not dialog._exporting, timeout=2000)
+
+    assert started[0].is_set()
+    assert "cancelada" in dialog.status.text().casefold()
     dialog.close()
 
 
