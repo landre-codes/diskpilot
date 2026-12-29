@@ -17,6 +17,7 @@ from app.features.recommendations import RecommendationsPage
 from app.services.model import ScanResult, Suggestion
 from app.services.state import AppState
 from appshell.theme import init_theme
+from appshell.widgets.common import EmptyState
 
 
 def _row(
@@ -149,6 +150,9 @@ def test_recommendations_page_exposes_searchable_table(
     page.show()
     qtbot.wait(50)
 
+    assert page.hero.isVisible()
+    assert page.search_host.isVisible()
+    assert page.filter_host.isVisible()
     assert len(page._sections) == 2
     caches = next(section for section in page._sections if section.key == "caches")
     build = next(section for section in page._sections if section.key == "build")
@@ -161,6 +165,18 @@ def test_recommendations_page_exposes_searchable_table(
     assert build.isVisible()
     assert build.table.model().index(0, 2).data() == r"C:\dados\build"
     assert "1 de 2" in page.count_label.text()
+
+    page.search.set_text("nao-existe")
+    qtbot.wait(400)
+    assert page.empty_host.isVisible()
+    assert not page.sections_host.isVisible()
+    assert page.hero.isVisible()
+    assert page.search_host.isVisible()
+    assert page.filter_host.isVisible()
+
+    page.search.set_text("build")
+    qtbot.wait(400)
+    assert build.isVisible()
 
     build.set_expanded(False)
     assert not build.expanded
@@ -197,6 +213,72 @@ def test_recommendation_section_collapse_is_animated(
     )
     assert section.expanded is True
     section.close()
+
+
+def test_recommendations_empty_state_is_compact(
+    qapp, qtbot, tmp_path: Path
+) -> None:
+    config = AppConfig(tmp_path / "config")
+    init_theme(qapp, config)
+    state = AppState(config)
+    page = RecommendationsPage(state)
+    qtbot.addWidget(page)
+    page.resize(1156, 820)
+    page.show()
+    qtbot.wait(80)
+
+    assert page.empty_host.isVisible()
+    assert not page.sections_host.isVisible()
+    # Sem recomendações não há métricas nem controles para exibir.
+    assert not page.hero.isVisible()
+    assert not page.search_host.isVisible()
+    assert not page.filter_host.isVisible()
+    assert page.banner.height() <= 80
+
+    content = page.scroll.widget()
+    banner_bottom = page.banner.mapTo(
+        content, page.banner.rect().bottomLeft()
+    ).y()
+    empty_top = page.empty_host.mapTo(
+        content, page.empty_host.rect().topLeft()
+    ).y()
+    assert empty_top - banner_bottom <= 20
+
+    empty = page.findChild(EmptyState)
+    assert empty is not None
+    assert "Sem recomendações ainda" in empty.title.text()
+    page.close()
+    state.shutdown()
+
+
+def test_recommendations_empty_after_scan_hides_metrics(
+    qapp, qtbot, tmp_path: Path
+) -> None:
+    config = AppConfig(tmp_path / "config")
+    init_theme(qapp, config)
+    state = AppState(config)
+    state.last_result = ScanResult(
+        total_size=1000,
+        total_files=2,
+        total_dirs=0,
+        suggestions=[],
+    )
+    page = RecommendationsPage(state)
+    qtbot.addWidget(page)
+    page.resize(1156, 820)
+    page.show()
+    qtbot.wait(80)
+
+    assert page.empty_host.isVisible()
+    assert not page.sections_host.isVisible()
+    assert not page.hero.isVisible()
+    assert not page.search_host.isVisible()
+    assert not page.filter_host.isVisible()
+    empty = page.findChild(EmptyState)
+    assert empty is not None
+    assert "Nenhuma recomendação persistida" in empty.title.text()
+    page.close()
+    state.shutdown()
 
 
 def test_short_path_keeps_last_parts() -> None:

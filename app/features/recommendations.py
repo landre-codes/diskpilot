@@ -93,13 +93,12 @@ class RecommendationsPage(BasePage):
         self.body = QVBoxLayout(content)
         self.body.setContentsMargins(0, 0, 8, 4)
         self.body.setSpacing(14)
-        self.body.addWidget(
-            DisclaimerBanner(
-                "O DiskPilot apenas recomenda: nenhum arquivo é removido. "
-                "Duplicatas são comparadas por nome e tamanho, não por conteúdo. "
-                "Valide cada caminho e o impacto na equipe antes de qualquer limpeza."
-            )
+        self.banner = DisclaimerBanner(
+            "O DiskPilot apenas recomenda: nenhum arquivo é removido. "
+            "Duplicatas são comparadas por nome e tamanho, não por conteúdo. "
+            "Valide cada caminho e o impacto na equipe antes de qualquer limpeza."
         )
+        self.body.addWidget(self.banner)
 
         # hero -------------------------------------------------------------
         self.hero = QFrame()
@@ -132,6 +131,7 @@ class RecommendationsPage(BasePage):
         self.hero_date = QLabel("")
         self.hero_date.setObjectName("Faint")
         left.addWidget(self.hero_date)
+        left.addStretch(1)
         hero_layout.addLayout(left, 1)
 
         metrics = QHBoxLayout()
@@ -140,10 +140,13 @@ class RecommendationsPage(BasePage):
         self.metric_count = self._metric(metrics, "SUGESTÕES", "—")
         self.metric_safe = self._metric(metrics, "ITENS SEGUROS", "—")
         hero_layout.addLayout(metrics)
+        hero_layout.setAlignment(metrics, Qt.AlignVCenter)
         self.body.addWidget(self.hero)
 
         # busca e filtros --------------------------------------------------
-        search_row = QHBoxLayout()
+        self.search_host = QWidget(self)
+        search_row = QHBoxLayout(self.search_host)
+        search_row.setContentsMargins(0, 0, 0, 0)
         search_row.setSpacing(8)
         self.search = SearchField(
             "Pesquisar sugestão, nome ou caminho.", 240, self
@@ -159,9 +162,11 @@ class RecommendationsPage(BasePage):
         self.copy_all_btn.setToolTip("Copiar todos os caminhos, um por linha")
         self.copy_all_btn.clicked.connect(self._copy_all)
         search_row.addWidget(self.copy_all_btn)
-        self.body.addLayout(search_row)
+        self.body.addWidget(self.search_host)
 
-        filter_row = QHBoxLayout()
+        self.filter_host = QWidget(self)
+        filter_row = QHBoxLayout(self.filter_host)
+        filter_row.setContentsMargins(0, 0, 0, 0)
         filter_row.setSpacing(8)
         filter_label = QLabel("Filtrar")
         filter_label.setObjectName("Muted")
@@ -195,20 +200,23 @@ class RecommendationsPage(BasePage):
         filter_hint.setObjectName("Faint")
         filter_hint.setWordWrap(True)
         filter_row.addWidget(filter_hint, 1)
-        self.body.addLayout(filter_row)
+        self.body.addWidget(self.filter_host)
 
         # seções por tipo --------------------------------------------------
         self.sections_host = QWidget(self)
         self.sections_layout = QVBoxLayout(self.sections_host)
         self.sections_layout.setContentsMargins(0, 0, 0, 0)
         self.sections_layout.setSpacing(10)
-        self.body.addWidget(self.sections_host, 1)
+        self.body.addWidget(self.sections_host)
 
         self.empty_host = QWidget(self)
         self.empty_layout = QVBoxLayout(self.empty_host)
         self.empty_layout.setContentsMargins(0, 0, 0, 0)
         self.empty_host.hide()
         self.body.addWidget(self.empty_host)
+        # Absorve a sobra vertical quando há poucos blocos (estado vazio ou
+        # filtro sem resultados) sem esticar banner, hero ou linhas de filtro.
+        self.body.addStretch(1)
 
         self.scroll.setWidget(content)
         root.addWidget(self.scroll, 1)
@@ -430,15 +438,22 @@ class RecommendationsPage(BasePage):
             f"{visible} de {total} caminho(s)" if total else ""
         )
         self.empty_host.hide()
-        self.sections_host.show()
         suggestions = self.state.suggestions
         if not suggestions or not self._rows:
+            self._set_empty_chrome_visible(False)
             self._show_empty_for_no_suggestions()
             return
+        self._set_empty_chrome_visible(True)
         if visible == 0:
             self._show_filter_empty()
             return
         self.sections_host.show()
+
+    def _set_empty_chrome_visible(self, visible: bool) -> None:
+        """Oculta hero e controles que não têm conteúdo no estado vazio."""
+        self.hero.setVisible(visible)
+        self.search_host.setVisible(visible)
+        self.filter_host.setVisible(visible)
 
     def _clear_empty(self) -> None:
         while self.empty_layout.count():
