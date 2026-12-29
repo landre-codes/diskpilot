@@ -401,7 +401,7 @@ class AppState(QObject):
         except (TypeError, ValueError):
             override = 0
         limit = estimate_max_entries(override=override)
-        logger.info(
+        logger.debug(
             "limite efetivo de análise: %s entradas (override=%s)",
             limit,
             override or "automático",
@@ -1372,7 +1372,10 @@ class AppState(QObject):
             if result.index is not None and result.index is not self.search_index:
                 result.index.delete(managed_dir=self.index_dir)
             self._discard_pending_index()
-            logger.info("scan result discarded after cancel gen=%s", generation)
+            logger.info(
+                "resultado da análise descartado após cancelamento (geração %s)",
+                generation,
+            )
             self.scanCancelled.emit()
             return
         if self._pending_restart:
@@ -1914,7 +1917,7 @@ class AppState(QObject):
             QTimer.singleShot(0, self.start_scan)
             return
         self._discard_pending_index()
-        logger.info("scan cancelled gen=%s", generation)
+        logger.info("análise cancelada (geração %s)", generation)
         self.scanCancelled.emit()
 
     @Slot(int, str)
@@ -1925,7 +1928,10 @@ class AppState(QObject):
         self._finish_task(generation)
         if cancelled:
             self._discard_pending_index()
-            logger.info("scan failure ignored after cancel gen=%s", generation)
+            logger.info(
+                "falha da análise ignorada após cancelamento (geração %s)",
+                generation,
+            )
             self.scanCancelled.emit()
             return
         if self._pending_restart:
@@ -1935,7 +1941,7 @@ class AppState(QObject):
             return
         self._discard_pending_index()
         self.last_error = message
-        logger.error("scan failed gen=%s: %s", generation, message)
+        logger.error("falha na análise (geração %s): %s", generation, message)
         self.scanFailed.emit(message)
 
     def _store_summary(self, result: ScanResult) -> None:

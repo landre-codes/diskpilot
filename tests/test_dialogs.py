@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
 
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QCloseEvent, QColor, QImage
 
 from app.config import AppConfig
 from app.services.model import ScanResult, ScanWarning
@@ -123,6 +123,27 @@ def test_export_dialog_cancels_background_task(
     assert started[0].is_set()
     assert "cancelada" in dialog.status.text().casefold()
     dialog.close()
+
+
+def test_export_dialog_close_while_exporting_cancels_and_closes(
+    qapp, qtbot, tmp_path: Path
+) -> None:
+    config = _config(tmp_path)
+    init_theme(qapp, config)
+    dialog = ExportDialog(None, ScanResult())
+    qtbot.addWidget(dialog)
+    dialog._exporting = True
+    dialog._cancel_event = threading.Event()
+    event = QCloseEvent()
+    dialog.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert dialog._cancel_event.is_set()
+    assert dialog._close_after_cancel
+
+    dialog._export_cancelled()
+    assert not dialog._exporting
+    assert dialog.result() == QDialog.DialogCode.Rejected
 
 
 def test_image_picker_loads_folder_in_background(qapp, qtbot, tmp_path: Path) -> None:

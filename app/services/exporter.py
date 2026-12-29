@@ -20,9 +20,9 @@ from appshell.tasks import TaskCancelled
 
 from .. import APP_NAME
 from appshell.utils import (
-    file_author_fast,
-    file_owner_fast,
-    format_bytes,
+    cached_file_author,
+    cached_file_owner,
+    format_bytes as _format_bytes,
     format_datetime,
 )
 from .history import compare_snapshots
@@ -91,6 +91,13 @@ def _decimal(value: float, places: int, decimal_point: str | None = None) -> str
     """Decimal no separador regional, sem fixar ponto ou vírgula."""
     point = decimal_point or _csv_format()[1]
     text = f"{float(value):.{places}f}"
+    return text if point == "." else text.replace(".", point)
+
+
+def format_bytes_localized(value: int | float, decimals: int = 1) -> str:
+    """Texto de tamanho com separador decimal regional, para abas XLSX."""
+    text = _format_bytes(value, decimals)
+    point = _csv_format()[1]
     return text if point == "." else text.replace(".", point)
 
 
@@ -176,13 +183,13 @@ def item_rows(
                     "bytes": node.size,
                     "size_gb": _gb_value(node.size),
                     "unit": "GB",
-                    "formatado": format_bytes(node.size),
+                    "formatado": format_bytes_localized(node.size),
                     "percentual": round(percent, 2),
                     "arquivos": node.files,
                     "pastas": node.dirs,
                     "modificado": format_datetime(node.mtime),
-                    "autor": file_author_fast(node.path) or "—",
-                    "proprietario": file_owner_fast(node.path) or "—",
+                    "autor": cached_file_author(node.path) or "—",
+                    "proprietario": cached_file_owner(node.path) or "—",
                     "erro": node.error,
                 }
             )
@@ -192,7 +199,7 @@ def item_rows(
 def summary_payload(result: ScanResult) -> dict[str, Any]:
     return {
         "total_bytes": result.total_size,
-        "total_formatado": format_bytes(result.total_size),
+        "total_formatado": format_bytes_localized(result.total_size),
         "arquivos": result.total_files,
         "pastas": result.total_dirs,
         "erros": result.errors,
@@ -204,11 +211,11 @@ def summary_payload(result: ScanResult) -> dict[str, Any]:
                 "caminho": root.path,
                 "nome": root.name,
                 "bytes": root.size,
-                "formatado": format_bytes(root.size),
+                "formatado": format_bytes_localized(root.size),
                 "arquivos": root.files,
                 "pastas": root.dirs,
-                "autor": file_author_fast(root.path) or "—",
-                "proprietario": file_owner_fast(root.path) or "—",
+                "autor": cached_file_author(root.path) or "—",
+                "proprietario": cached_file_owner(root.path) or "—",
             }
             for root in result.roots
         ],
@@ -380,57 +387,80 @@ def _write_gain_sheet(
     sheet["A2"].alignment = Alignment(wrap_text=True, vertical="top")
     sheet.row_dimensions[2].height = 42
     _append_safe(sheet, [])
-    _append_safe(sheet, ["Comparação", ""])
-    _style_header(sheet, 4, 2)
+    _append_safe(sheet, ["Comparação", "", "Bytes"])
+    _style_header(sheet, 4, 3)
 
     reason = str(comparison.get("reason", "") or "")
     if not available:
         reason = reason or "histórico insuficiente"
+    before_total = int(previous.get("total_size", 0) or 0)
+    after_total = int(current.get("total_size", 0) or 0)
+    reclaimed = int(comparison.get("reclaimed", 0) or 0)
+    increase = int(comparison.get("increase", 0) or 0)
+    net_delta = abs(int(comparison.get("net_delta", 0) or 0))
+    identified_safe = int(comparison.get("identified_safe", 0) or 0)
+    identified_review = int(comparison.get("identified_review", 0) or 0)
+    identified_total = int(comparison.get("identified_total", 0) or 0)
     summary_rows = [
         (
             "Snapshot anterior",
             format_datetime(previous.get("started_at")) if previous else "-",
+            None,
         ),
         (
             "Snapshot atual",
             format_datetime(current.get("started_at")) if current else "-",
+            None,
         ),
-        ("Comparável", "Sim" if comparable else "Não"),
+        ("Comparável", "Sim" if comparable else "Não", None),
         (
             "Observação",
             reason
             or "mesmas raízes e snapshots completos",
+            None,
         ),
-        ("Total antes", format_bytes(previous.get("total_size", 0))),
-        ("Total depois", format_bytes(current.get("total_size", 0))),
+        ("Total antes", format_bytes_localized(before_total), before_total),
+        ("Total depois", format_bytes_localized(after_total), after_total),
         (
             "Redução líquida observada",
-            format_bytes(comparison.get("reclaimed", 0)),
+            format_bytes_localized(reclaimed),
+            reclaimed,
         ),
         (
             "Aumento líquido observado",
-            format_bytes(comparison.get("increase", 0)),
+            format_bytes_localized(increase),
+            increase,
         ),
         (
             "Variação líquida",
-            format_bytes(abs(int(comparison.get("net_delta", 0) or 0))),
+            format_bytes_localized(net_delta),
+            net_delta,
         ),
         (
             "Economia identificada (segura)",
-            format_bytes(comparison.get("identified_safe", 0)),
+            format_bytes_localized(identified_safe),
+            identified_safe,
         ),
         (
             "Economia identificada (revisão)",
-            format_bytes(comparison.get("identified_review", 0)),
+            format_bytes_localized(identified_review),
+            identified_review,
         ),
         (
             "Economia identificada (total)",
-            format_bytes(comparison.get("identified_total", 0)),
+            format_bytes_localized(identified_total),
+            identified_total,
         ),
-        ("Snapshots no histórico", len(comparison.get("history", []))),
+        (
+            "Snapshots no histórico",
+            len(comparison.get("history", [])),
+            None,
+        ),
     ]
-    for label, value in summary_rows:
-        _append_safe(sheet, [label, value])
+    for label, value, bytes_value in summary_rows:
+        _append_safe(sheet, [label, value, bytes_value])
+        if bytes_value is not None:
+            sheet.cell(row=sheet.max_row, column=3).number_format = "#,##0"
 
     root_rows = comparison.get("roots", [])
     if root_rows:
@@ -447,22 +477,35 @@ def _write_gain_sheet(
             "Δ arquivos",
             "Δ pastas",
             "Situação",
+            "Antes (bytes)",
+            "Depois (bytes)",
+            "Redução (bytes)",
+            "Aumento (bytes)",
         ]
         _append_safe(sheet, headers)
         _style_header(sheet, sheet.max_row, len(headers))
         for row in root_rows:
-            _append_safe(sheet,
+            _append_safe(
+                sheet,
                 [
                     row.get("path", ""),
-                    format_bytes(row.get("before_size", 0)),
-                    format_bytes(row.get("after_size", 0)),
-                    format_bytes(row.get("reclaimed", 0)),
-                    format_bytes(row.get("increase", 0)),
+                    format_bytes_localized(row.get("before_size", 0)),
+                    format_bytes_localized(row.get("after_size", 0)),
+                    format_bytes_localized(row.get("reclaimed", 0)),
+                    format_bytes_localized(row.get("increase", 0)),
                     int(row.get("file_delta", 0)),
                     int(row.get("dir_delta", 0)),
                     row.get("status", ""),
-                ]
+                    int(row.get("before_size", 0) or 0),
+                    int(row.get("after_size", 0) or 0),
+                    int(row.get("reclaimed", 0) or 0),
+                    int(row.get("increase", 0) or 0),
+                ],
             )
+            for column in range(9, 13):
+                sheet.cell(
+                    row=sheet.max_row, column=column
+                ).number_format = "#,##0"
 
     history_rows = comparison.get("history", [])
     if history_rows:
@@ -479,22 +522,33 @@ def _write_gain_sheet(
             "Economia em revisão",
             "Entradas do índice",
             "Truncado",
+            "Total (bytes)",
+            "Economia segura (bytes)",
+            "Economia em revisão (bytes)",
         ]
         _append_safe(sheet, history_headers)
         _style_header(sheet, sheet.max_row, len(history_headers))
         for entry in history_rows:
-            _append_safe(sheet,
+            _append_safe(
+                sheet,
                 [
                     format_datetime(entry.get("started_at")),
-                    format_bytes(entry.get("total_size", 0)),
+                    format_bytes_localized(entry.get("total_size", 0)),
                     int(entry.get("total_files", 0)),
                     int(entry.get("total_dirs", 0)),
-                    format_bytes(entry.get("safe_savings", 0)),
-                    format_bytes(entry.get("review_savings", 0)),
+                    format_bytes_localized(entry.get("safe_savings", 0)),
+                    format_bytes_localized(entry.get("review_savings", 0)),
                     int(entry.get("index_entries", 0)),
                     "Sim" if entry.get("truncated") else "Não",
-                ]
+                    int(entry.get("total_size", 0) or 0),
+                    int(entry.get("safe_savings", 0) or 0),
+                    int(entry.get("review_savings", 0) or 0),
+                ],
             )
+            for column in range(9, 12):
+                sheet.cell(
+                    row=sheet.max_row, column=column
+                ).number_format = "#,##0"
     else:
         _append_safe(sheet, [])
         _append_safe(sheet,
@@ -513,6 +567,10 @@ def _write_gain_sheet(
         ("F", 14),
         ("G", 14),
         ("H", 22),
+        ("I", 18),
+        ("J", 18),
+        ("K", 18),
+        ("L", 18),
     ):
         sheet.column_dimensions[column].width = width
     sheet.freeze_panes = "A2"

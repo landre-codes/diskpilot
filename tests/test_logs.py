@@ -26,11 +26,14 @@ def test_display_parts_normalizes_date_and_level() -> None:
     )
 
     assert level == "INFO"
-    assert text == "18/11/2026 15:19:18 INFO diskpilot.state: análise concluída"
+    assert text == "18/11/2026 15:19:18 INFO Análise: análise concluída"
     assert "\ufffc" not in text
     assert _display_line(
         "2026-11-18 15:19:18 INFO diskpilot.state: ok"
-    ) == "18/11/2026 15:19:18 INFO diskpilot.state: ok"
+    ) == "18/11/2026 15:19:18 INFO Análise: ok"
+    assert _display_line(
+        "2026-11-18 15:19:18 INFO appshell.theme: tema aplicado"
+    ) == "18/11/2026 15:19:18 INFO Tema: tema aplicado"
 
 
 def test_display_parts_aliases_warn_and_critical() -> None:
@@ -72,6 +75,8 @@ def test_logs_page_renders_level_icons(qapp, tmp_path: Path) -> None:
         assert "\ufffc" not in page._plain_text
         assert "INFO" in page._plain_text
         assert "ERROR" in page._plain_text
+        assert "Análise: ok" in page._plain_text
+        assert "Varredura: atencao" in page._plain_text
     finally:
         page.close()
         state.shutdown()

@@ -984,6 +984,7 @@ class ExportDialog(SheetDialog):
         self._exporting = False
         self._task: _ExportTask | None = None
         self._cancel_event: threading.Event | None = None
+        self._close_after_cancel = False
         self._signals = _ExportSignals()
         self._signals.finished.connect(self._export_finished)
         self._signals.failed.connect(self._export_failed)
@@ -1084,9 +1085,10 @@ class ExportDialog(SheetDialog):
         note = QLabel(
             "A gravação ocorre em segundo plano. CSV: Top 1000 e caminhos das "
             "sugestões, um por linha; separador de campos e decimal seguem a "
-            "configuração regional do Windows. XLSX/XLSB: abas Resumo, Ganho "
-            "verificado, Top 1000, Sugestões e Caminhos das sugestões. XLSB "
-            "requer Microsoft Excel instalado."
+            "configuração regional do Windows. Autor e Proprietário usam os "
+            "metadados já carregados na árvore, sem reler arquivos. XLSX/XLSB: "
+            "abas Resumo, Ganho verificado, Top 1000, Sugestões e Caminhos das "
+            "sugestões. XLSB requer Microsoft Excel instalado."
         )
         note.setObjectName("Faint")
         note.setWordWrap(True)
@@ -1224,6 +1226,7 @@ class ExportDialog(SheetDialog):
             finally:
                 confirm.deleteLater()
         self._exporting = True
+        self._close_after_cancel = False
         self._cancel_event = threading.Event()
         self.export_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -1240,9 +1243,10 @@ class ExportDialog(SheetDialog):
         self._task = task
         self._pool.start(task)
 
-    def _request_cancel(self) -> None:
+    def _request_cancel(self, *, close_after: bool = False) -> None:
         if not self._exporting:
             return
+        self._close_after_cancel = self._close_after_cancel or close_after
         if self._cancel_event is not None:
             self._cancel_event.set()
         self.cancel_btn.setEnabled(False)
@@ -1252,6 +1256,7 @@ class ExportDialog(SheetDialog):
         self._exporting = False
         self._task = None
         self._cancel_event = None
+        self._close_after_cancel = False
         self.export_btn.setEnabled(True)
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setText("Cancelar")
@@ -1262,14 +1267,20 @@ class ExportDialog(SheetDialog):
         self.accept()
 
     def _export_failed(self, message: str) -> None:
+        should_close = self._close_after_cancel
         self._reset_export_controls()
         self.status.setText("")
         self._show_error(message)
+        if should_close:
+            super().reject()
 
     def _export_cancelled(self) -> None:
+        should_close = self._close_after_cancel
         self._reset_export_controls()
         self.error.setVisible(False)
         self.status.setText("Exportação cancelada.")
+        if should_close:
+            super().reject()
 
     def reject(self) -> None:
         if self._exporting:
@@ -1279,7 +1290,7 @@ class ExportDialog(SheetDialog):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._exporting:
-            self._request_cancel()
+            self._request_cancel(close_after=True)
             event.ignore()
             return
         super().closeEvent(event)

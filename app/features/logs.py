@@ -69,10 +69,35 @@ _LEVEL_COLORS = {
     "THREAD": "#7ee787",
 }
 _LEVEL_ALIASES = {"WARN": "WARNING", "CRITICAL": "ERROR"}
+_LOGGER_LABELS = {
+    "diskpilot": "DiskPilot",
+    "diskpilot.state": "Análise",
+    "diskpilot.scanner": "Varredura",
+    "diskpilot.index": "Índice",
+    "diskpilot.exporter": "Exportação",
+    "diskpilot.history": "Histórico",
+    "diskpilot.indexed_suggestions": "Sugestões",
+    "appshell": "Shell",
+    "appshell.shell": "Janela",
+    "appshell.tasks": "Tarefas",
+    "appshell.theme": "Tema",
+    "appshell.config": "Configuração",
+    "appshell.utils": "Utilitários",
+    "appshell.icons": "Ícones",
+}
+
+
+def _friendly_payload(payload: str) -> str:
+    """Troca o nome técnico do logger por um rótulo curto em português."""
+    logger_name, separator, message = payload.partition(": ")
+    if not separator:
+        return payload
+    label = _LOGGER_LABELS.get(logger_name, logger_name)
+    return f"{label}: {message}" if label else message
 
 
 def _display_parts(line: str, crash: bool = False) -> tuple[str, str]:
-    """Separa a linha em nível (para ícone) e texto puro."""
+    """Separa a linha em nível (para ícone) e texto puro amigável."""
     if crash:
         if line.startswith("Windows fatal exception"):
             return "ERROR", line
@@ -87,11 +112,12 @@ def _display_parts(line: str, crash: bool = False) -> tuple[str, str]:
         f"{match.group(4)}:{match.group(5)}:{match.group(6)}"
     )
     rest = match.group(7)
-    raw_level = rest.split(" ", 1)[0]
+    raw_level, _, payload = rest.partition(" ")
     level = _LEVEL_ALIASES.get(raw_level, raw_level)
     if level not in _LEVEL_ICON_NAMES:
         level = ""
-    return level, f"{date} {rest}"
+    display_level = level or raw_level
+    return level, f"{date} {display_level} {_friendly_payload(payload)}"
 
 
 def _display_line(line: str, crash: bool = False) -> str:

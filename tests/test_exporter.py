@@ -193,6 +193,107 @@ def test_csv_export_preserves_existing_target_on_failure(
     assert not list(tmp_path.glob("saida.tmp-*"))
 
 
+@pytest.mark.parametrize(
+    ("delimiter", "decimal_point"),
+    [(";", ","), (",", ".")],
+)
+def test_xlsx_all_tabs_follow_locale_and_keep_numeric_columns(
+    tmp_path: Path,
+    monkeypatch,
+    delimiter: str,
+    decimal_point: str,
+) -> None:
+    monkeypatch.setattr(
+        exporter_module,
+        "_csv_format",
+        lambda: (delimiter, decimal_point),
+    )
+    gib = 1024**3
+    root = Node(
+        path=str(tmp_path),
+        name="raiz",
+        is_dir=True,
+        dirs=2,
+        size=3 * gib,
+        files=2,
+    )
+    folder = Node(
+        path=str(tmp_path / "pasta"),
+        name="pasta",
+        is_dir=True,
+        dirs=1,
+        size=3 * gib,
+        files=2,
+    )
+    leaf = Node(
+        path=str(tmp_path / "pasta" / "arquivo.bin"),
+        name="arquivo.bin",
+        is_dir=False,
+        size=3 * gib,
+        files=1,
+    )
+    result = ScanResult(
+        roots=[root],
+        total_size=3 * gib,
+        total_files=2,
+        total_dirs=2,
+        elapsed=1.234,
+    )
+    history = [
+        {
+            "version": 1,
+            "started_at": 100.0,
+            "total_size": 4 * gib,
+            "total_files": 2,
+            "total_dirs": 2,
+            "safe_savings": 0,
+            "review_savings": 0,
+            "index_entries": 3,
+            "roots": [
+                {"path": str(tmp_path), "size": 4 * gib, "files": 2, "dirs": 2}
+            ],
+        },
+        {
+            "version": 1,
+            "started_at": 200.0,
+            "total_size": 3 * gib,
+            "total_files": 2,
+            "total_dirs": 2,
+            "safe_savings": 0,
+            "review_savings": 0,
+            "index_entries": 3,
+            "roots": [
+                {"path": str(tmp_path), "size": 3 * gib, "files": 2, "dirs": 2}
+            ],
+        },
+    ]
+    output = tmp_path / "locale.xlsx"
+    write_xlsx(result, [folder], [leaf], str(output), history=history)
+
+    workbook = load_workbook(output, data_only=False)
+    summary = workbook["Resumo"]
+    gain = workbook["Ganho verificado"]
+    top = workbook["Top 1000"]
+
+    expected_3gb = f"3{decimal_point}0 GB"
+    expected_4gb = f"4{decimal_point}0 GB"
+    expected_1gb = f"1{decimal_point}0 GB"
+    assert summary["B5"].value == expected_3gb
+    assert summary["B6"].value == 3 * gib
+    assert summary["C16"].value == expected_3gb
+    assert summary["D16"].value == 3 * gib
+
+    assert gain["B9"].value == expected_4gb
+    assert gain["C9"].value == 4 * gib
+    assert gain["B10"].value == expected_3gb
+    assert gain["C10"].value == 3 * gib
+    assert gain["B11"].value == expected_1gb
+    assert gain["C11"].value == gib
+
+    assert top["F2"].value == 3.0
+    assert top["G2"].value == 100.0
+
+
 def test_xlsx_sanitizes_control_characters(tmp_path: Path) -> None:
     result, files = _scan(tmp_path)
     files[0].error = "erro\x01quebrado"

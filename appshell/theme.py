@@ -742,8 +742,13 @@ class ThemeManager(QObject):
             except Exception:
                 pass
         self.changed.emit(key)
-        logging.getLogger("appshell.theme").info(
-            "tema %s aplicado em %.2fs (cache=%s)",
+        logger = logging.getLogger("appshell.theme")
+        logger.info(
+            "Tema %s aplicado",
+            "escuro" if key == "dark" else "claro",
+        )
+        logger.debug(
+            "tema %s: %.2fs (cache=%s)",
             key,
             time.perf_counter() - inicio,
             "sim" if was_cached else "nao",
